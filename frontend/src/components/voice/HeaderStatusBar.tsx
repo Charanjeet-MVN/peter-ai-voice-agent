@@ -10,6 +10,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { ConnectionStatus } from "@/hooks/useBackendHealth";
+import { API_BASE_URL } from "@/lib/api";
 import type { BackendHealth } from "@/types/voice";
 
 interface HeaderStatusBarProps {
@@ -103,7 +104,9 @@ export function HeaderStatusBar({
                 : `Keys Missing (${health?.missing_keys.length ?? 0})`
               : status === "checking"
                 ? "Checking API..."
-                : "API Offline"}
+                : status === "unconfigured"
+                  ? "API URL Missing"
+                  : "API Offline"}
           </span>
           <ChevronDown
             className={`h-3.5 w-3.5 opacity-70 transition-transform ${
@@ -124,7 +127,9 @@ export function HeaderStatusBar({
                   <p className="font-mono text-[10px] text-slate-400">
                     {health
                       ? `${health.version} · ${health.environment}`
-                      : "Start FastAPI on port 8000"}
+                      : API_BASE_URL
+                        ? "Backend unreachable"
+                        : "NEXT_PUBLIC_API_BASE_URL missing"}
                   </p>
                 </div>
               </div>
@@ -138,13 +143,24 @@ export function HeaderStatusBar({
               </button>
             </div>
 
+            {status === "unconfigured" && (
+              <div className="mt-3 rounded-xl border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                Configuration error:{" "}
+                <code className="font-mono text-[11px] text-rose-100">
+                  NEXT_PUBLIC_API_BASE_URL
+                </code>{" "}
+                is not set. Set this environment variable to your backend API
+                base URL and redeploy or restart the frontend.
+              </div>
+            )}
+
             {status === "offline" && (
               <div className="mt-3 rounded-xl border border-rose-500/25 bg-rose-950/35 px-3 py-2 text-xs text-rose-200">
-                {error || "Backend unreachable."} Run FastAPI via uvicorn on{" "}
+                {error || "Backend unreachable."} Verify that the backend at{" "}
                 <code className="font-mono text-[11px] text-rose-100">
-                  127.0.0.1:8000
-                </code>
-                .
+                  {API_BASE_URL}
+                </code>{" "}
+                is running and allows CORS from this origin.
               </div>
             )}
 

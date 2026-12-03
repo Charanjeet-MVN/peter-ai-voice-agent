@@ -10,9 +10,16 @@ import type {
   VoiceState,
 } from "@/types/voice";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ||
-  "http://127.0.0.1:8000";
+function normalizeBaseUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  // Strip trailing slashes and an accidental trailing /api to prevent /api/api/...
+  return trimmed.replace(/\/+$/, "").replace(/\/api$/i, "");
+}
+
+export const API_BASE_URL: string | null = normalizeBaseUrl(
+  process.env.NEXT_PUBLIC_API_BASE_URL
+);
 
 export class ApiError extends Error {
   status: number;
@@ -24,6 +31,23 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function requireApiBaseUrl(): string {
+  if (!API_BASE_URL) {
+    throw new ApiError(
+      "Backend API URL is not configured. Set NEXT_PUBLIC_API_BASE_URL in your environment.",
+      0,
+      "missing_api_base_url"
+    );
+  }
+  return API_BASE_URL;
+}
+
+export function buildApiUrl(path: string): string {
+  const base = requireApiBaseUrl();
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${base}${normalizedPath}`;
 }
 
 async function parseErrorResponse(response: Response): Promise<ApiError> {
@@ -51,7 +75,7 @@ export async function fetchBackendHealth(signal?: AbortSignal): Promise<{
   latencyMs: number;
 }> {
   const startedAt = performance.now();
-  const response = await fetch(`${API_BASE_URL}/api/health`, {
+  const response = await fetch(buildApiUrl("/api/health"), {
     method: "GET",
     cache: "no-store",
     signal,
@@ -69,7 +93,7 @@ export async function fetchBackendHealth(signal?: AbortSignal): Promise<{
 export async function fetchVoiceCapabilities(
   signal?: AbortSignal
 ): Promise<VoiceCapabilities> {
-  const response = await fetch(`${API_BASE_URL}/api/voice/capabilities`, {
+  const response = await fetch(buildApiUrl("/api/voice/capabilities"), {
     method: "GET",
     cache: "no-store",
     signal,
@@ -87,7 +111,7 @@ export async function startInterviewSession(params: {
   roleTitle?: string;
   languageCode?: string;
 }): Promise<SessionStartResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/voice/session/start`, {
+  const response = await fetch(buildApiUrl("/api/voice/session/start"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -109,7 +133,7 @@ export async function resetInterviewSession(params: {
   roleTitle?: string;
   languageCode?: string;
 }): Promise<SessionStateSnapshot> {
-  const response = await fetch(`${API_BASE_URL}/api/voice/session/reset`, {
+  const response = await fetch(buildApiUrl("/api/voice/session/reset"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -133,6 +157,7 @@ export async function transcribeAudioBlob(params: {
   languageCode?: string;
   onUploadComplete?: () => void;
 }): Promise<TranscribeResponse> {
+  const endpointUrl = buildApiUrl("/api/voice/transcribe");
   const formData = new FormData();
   const ext = params.audioBlob.type.includes("mp4")
     ? "m4a"
@@ -155,7 +180,7 @@ export async function transcribeAudioBlob(params: {
 
   return await new Promise<TranscribeResponse>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE_URL}/api/voice/transcribe`, true);
+    xhr.open("POST", endpointUrl, true);
 
     xhr.upload.onload = () => {
       params.onUploadComplete?.();
@@ -206,7 +231,7 @@ export async function sendConversationTurn(params: {
   userText: string;
   languageCode?: string;
 }): Promise<TurnResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/voice/turn`, {
+  const response = await fetch(buildApiUrl("/api/voice/turn"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -228,7 +253,7 @@ export async function synthesizeSpeech(params: {
   languageCode?: string;
   speaker?: string;
 }): Promise<SynthesizeResponse> {
-  const response = await fetch(`${API_BASE_URL}/api/voice/synthesize`, {
+  const response = await fetch(buildApiUrl("/api/voice/synthesize"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -249,8 +274,9 @@ export async function syncSessionState(
   state: VoiceState,
   sessionId?: string
 ): Promise<SessionStateSnapshot | null> {
+  if (!API_BASE_URL) return null;
   try {
-    const response = await fetch(`${API_BASE_URL}/api/voice/session/state`, {
+    const response = await fetch(buildApiUrl("/api/voice/session/state"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ state, session_id: sessionId }),
@@ -267,7 +293,7 @@ export async function generateRecruiterReport(
   forceRegenerate = false
 ): Promise<RecruiterReport> {
   const response = await fetch(
-    `${API_BASE_URL}/api/voice/session/${encodeURIComponent(sessionId)}/report`,
+    buildApiUrl(`/api/voice/session/${encodeURIComponent(sessionId)}/report`),
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
