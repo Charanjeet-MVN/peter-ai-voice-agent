@@ -1,8 +1,10 @@
 """Tests for Phase 2 multi-provider voice pipeline, error paths, and session memory."""
 
 import base64
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+import wave
 import httpx
 from fastapi.testclient import TestClient
 from google.genai import errors as genai_errors
@@ -27,6 +29,16 @@ def _make_registry(
         peter_api_timeout_seconds=5.0,
     )
     return VoiceServiceRegistry(settings)
+
+
+def _make_valid_wav(seconds: float = 1.0, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * int(seconds * sample_rate))
+    return buf.getvalue()
 
 
 def test_missing_api_keys_return_clear_config_errors() -> None:
@@ -97,12 +109,14 @@ def test_sarvam_stt_invalid_key_network_error_and_empty_transcript() -> None:
     try:
         client = TestClient(app)
 
+        valid_wav = _make_valid_wav(1.0)
+
         # Invalid Sarvam API key (401)
         mock_401 = httpx.Response(401, json={"message": "Invalid subscription key"})
         with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_401)):
             resp = client.post(
                 "/api/voice/transcribe",
-                files={"audio": ("sample.webm", b"a" * 1024, "audio/webm")},
+                files={"audio": ("sample.wav", valid_wav, "audio/wav")},
             )
             assert resp.status_code == 401
             assert resp.json()["error"] == "provider_authentication_failed"
@@ -115,7 +129,7 @@ def test_sarvam_stt_invalid_key_network_error_and_empty_transcript() -> None:
         ):
             resp = client.post(
                 "/api/voice/transcribe",
-                files={"audio": ("sample.webm", b"a" * 1024, "audio/webm")},
+                files={"audio": ("sample.wav", valid_wav, "audio/wav")},
             )
             assert resp.status_code == 504
             assert resp.json()["error"] == "provider_timeout"
@@ -128,7 +142,7 @@ def test_sarvam_stt_invalid_key_network_error_and_empty_transcript() -> None:
         with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=mock_empty)):
             resp = client.post(
                 "/api/voice/transcribe",
-                files={"audio": ("sample.webm", b"a" * 1024, "audio/webm")},
+                files={"audio": ("sample.wav", valid_wav, "audio/wav")},
             )
             assert resp.status_code == 200
             assert resp.json()["is_empty"] is True

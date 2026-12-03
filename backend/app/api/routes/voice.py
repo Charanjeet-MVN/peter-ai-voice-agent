@@ -1,12 +1,16 @@
 """Voice pipeline endpoints: STT (Sarvam Saaras), AI (Gemini), TTS (Sarvam Bulbul), and session state."""
 
 from datetime import datetime, timezone
+import logging
+import time
 import uuid
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from app.core.config import Settings, get_settings
-from app.core.exceptions import AudioValidationError
+from app.core.exceptions import AudioValidationError, PeterServiceError
 from app.models.schemas import (
     LanguageOption,
+    RecruiterReport,
+    RecruiterReportRequest,
     SessionStartRequest,
     SessionStartResponse,
     SessionStateResponse,
@@ -16,12 +20,14 @@ from app.models.schemas import (
     TranscribeResponse,
     TurnRequest,
     TurnResponse,
+    TurnTimings,
     VoiceCapabilitiesResponse,
     VoiceState,
 )
 from app.services.audio_handler import validate_audio_upload
 from app.services.registry import VoiceServiceRegistry, get_voice_registry
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
 
@@ -122,12 +128,17 @@ async def transcribe_audio(
     registry: VoiceServiceRegistry = Depends(get_voice_registry),
 ) -> TranscribeResponse:
     """Validate uploaded microphone audio and transcribe via Sarvam Saaras."""
+    read_started = time.perf_counter()
     raw_bytes = await audio.read()
+    upload_read_ms = round((time.perf_counter() - read_started) * 1000, 2)
+
+    val_started = time.perf_counter()
     validated = validate_audio_upload(
         raw_bytes,
         filename=audio.filename,
         content_type=audio.content_type,
     )
+    validation_ms = round((time.perf_counter() - val_started) * 1000, 2)
 
     resolved_session = (session_id or "").strip() or registry.conversation_manager.default_session_id
     session = registry.conversation_manager.get_or_create(resolved_session)
@@ -142,6 +153,13 @@ async def transcribe_audio(
         registry.conversation_manager.transition(session.session_id, VoiceState.ERROR)
         raise
 
+    timings = result.timings.model_copy(
+        update={
+            "upload_read_ms": upload_read_ms,
+            "validation_ms": validation_ms,
+        }
+    )
+
     registry.conversation_manager.transition(session.session_id, VoiceState.STANDBY)
     return TranscribeResponse(
         transcript=result.transcript,
@@ -149,6 +167,8 @@ async def transcribe_audio(
         language_code=result.language_code,
         language_probability=result.language_probability,
         request_id=result.request_id,
+        chunk_count=result.chunk_count,
+        timings=timings,
     )
 
 
@@ -173,8 +193,11 @@ async def process_conversation_turn(
     )
     registry.conversation_manager.transition(session.session_id, VoiceState.THINKING)
 
+    turn_started = time.perf_counter()
     try:
+        gemini_started = time.perf_counter()
         ai_output = await registry.gemini_intelligence.generate_reply(session, cleaned_text)
+        gemini_ms = round((time.perf_counter() - gemini_started) * 1000, 2)
     except Exception:
         registry.conversation_manager.transition(session.session_id, VoiceState.ERROR)
         raise
@@ -194,6 +217,13 @@ async def process_conversation_turn(
         VoiceState.COMPLETED if session.interview_completed else VoiceState.STANDBY
     )
     registry.conversation_manager.transition(session.session_id, next_state)
+    total_turn_ms = round((time.perf_counter() - turn_started) * 1000, 2)
+    logger.info(
+        "Gemini turn completed | session=%s gemini_ms=%s total_turn_ms=%s",
+        session.session_id,
+        gemini_ms,
+        total_turn_ms,
+    )
 
     return TurnResponse(
         session_id=session.session_id,
@@ -206,6 +236,7 @@ async def process_conversation_turn(
         interview_insights=session.interview_insights,
         model=settings.gemini_model,
         timestamp=datetime.now(timezone.utc),
+        timings=TurnTimings(gemini_ms=gemini_ms, total_turn_ms=total_turn_ms),
     )
 
 
@@ -299,3 +330,57 @@ async def reset_session_state(
         candidate_profile=session.candidate_profile,
         interview_insights=session.interview_insights,
     )
+
+
+@router.post("/session/{session_id}/report", response_model=RecruiterReport)
+async def generate_session_report(
+    session_id: str,
+    payload: RecruiterReportRequest | None = None,
+    settings: Settings = Depends(get_settings),
+    registry: VoiceServiceRegistry = Depends(get_voice_registry),
+) -> RecruiterReport:
+    """Generate a structured, evidence-based recruiter report from the session transcript."""
+    session = registry.conversation_manager.get_session(session_id)
+    if session is None:
+        raise PeterServiceError(
+            f"Interview session '{session_id}' was not found.",
+            status_code=404,
+            error_code="session_not_found",
+        )
+
+    candidate_turns = [t for t in session.turns if t.speaker == "user"]
+    if not session.turns or not candidate_turns:
+        raise PeterServiceError(
+            "Cannot generate a recruiter report because the transcript has no candidate responses yet.",
+            status_code=400,
+            error_code="insufficient_transcript",
+        )
+
+    force_regenerate = bool(payload and payload.force_regenerate)
+    lock = registry.conversation_manager.get_report_lock(session.session_id)
+
+    async with lock:
+        if (
+            not force_regenerate
+            and session.cached_report is not None
+            and session.report_turn_count == len(session.turns)
+        ):
+            return session.cached_report.model_copy(update={"cached": True})
+
+        report_payload = await registry.gemini_intelligence.generate_recruiter_report(
+            session
+        )
+        report = RecruiterReport(
+            **report_payload.model_dump(),
+            session_id=session.session_id,
+            generated_at=datetime.now(timezone.utc),
+            model=settings.gemini_model,
+            turn_count=len(session.turns),
+            candidate_turn_count=len(candidate_turns),
+            cached=False,
+        )
+        session.cached_report = report
+        session.report_turn_count = len(session.turns)
+        session.interview_completed = True
+        registry.conversation_manager.transition(session.session_id, VoiceState.COMPLETED)
+        return report

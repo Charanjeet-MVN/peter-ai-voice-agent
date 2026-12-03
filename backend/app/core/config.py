@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     sarvam_tts_speaker: str = "shubh"
     peter_default_language: str = "en-IN"
     peter_api_timeout_seconds: float = 30.0
+    sarvam_stt_concurrency: int = 2
     peter_system_prompt: str | None = None
 
     model_config = SettingsConfigDict(

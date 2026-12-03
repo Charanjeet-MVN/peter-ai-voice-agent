@@ -1,5 +1,6 @@
 """Modular conversation session and state manager for PETER."""
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import uuid
@@ -7,6 +8,7 @@ from app.models.schemas import (
     CandidateProfile,
     InterviewInsights,
     ModuleReadiness,
+    RecruiterReport,
     VoiceModuleStatus,
     VoiceState,
 )
@@ -34,6 +36,8 @@ class ConversationSession:
     candidate_profile: CandidateProfile = field(default_factory=CandidateProfile)
     interview_insights: InterviewInsights = field(default_factory=InterviewInsights)
     interview_completed: bool = False
+    cached_report: RecruiterReport | None = None
+    report_turn_count: int = 0
 
 
 class ConversationManager:
@@ -42,8 +46,20 @@ class ConversationManager:
     def __init__(self, default_language: str = "en-IN") -> None:
         self._default_language = default_language
         self._sessions: dict[str, ConversationSession] = {}
+        self._report_locks: dict[str, asyncio.Lock] = {}
         self.default_session_id = "default"
         self.get_or_create(self.default_session_id)
+
+    def get_session(self, session_id: str) -> ConversationSession | None:
+        """Return an existing session without creating a new one."""
+        return self._sessions.get(session_id.strip())
+
+    def get_report_lock(self, session_id: str) -> asyncio.Lock:
+        """Return per-session lock to prevent duplicate concurrent report generation."""
+        key = session_id.strip()
+        if key not in self._report_locks:
+            self._report_locks[key] = asyncio.Lock()
+        return self._report_locks[key]
 
     def get_or_create(
         self,
@@ -92,6 +108,8 @@ class ConversationManager:
     def record_turn(self, session_id: str, speaker: str, text: str) -> ConversationSession:
         session = self.get_or_create(session_id)
         session.turns.append(ConversationTurn(speaker=speaker, text=text))
+        session.cached_report = None
+        session.report_turn_count = 0
         session.updated_at = datetime.now(timezone.utc)
         return session
 

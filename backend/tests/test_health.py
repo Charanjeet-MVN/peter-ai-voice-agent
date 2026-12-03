@@ -41,6 +41,7 @@ def test_voice_capabilities_exposes_models_and_default_language() -> None:
 def test_session_state_transitions_all_phase2_states() -> None:
     states = [
         "listening",
+        "uploading",
         "transcribing",
         "thinking",
         "speaking",

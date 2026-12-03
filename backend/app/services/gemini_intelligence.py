@@ -1,11 +1,13 @@
-"""Google Gemini conversational intelligence engine using the official google-genai SDK."""
+"""Google Gemini conversational intelligence and report engine using google-genai."""
 
 import asyncio
 import json
 import logging
+from typing import TypeVar
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from pydantic import BaseModel
 from app.core.config import Settings
 from app.core.exceptions import (
     ProviderAuthError,
@@ -13,8 +15,12 @@ from app.core.exceptions import (
     ProviderTimeoutError,
     ProviderUpstreamError,
 )
-from app.core.prompts import DEFAULT_PETER_RECRUITMENT_PROMPT
+from app.core.prompts import (
+    DEFAULT_PETER_RECRUITMENT_PROMPT,
+    RECRUITER_REPORT_SYSTEM_PROMPT,
+)
 from app.models.schemas import (
+    GeminiRecruiterReportPayload,
     GeminiStructuredResponse,
     ModuleReadiness,
     VoiceModuleStatus,
@@ -23,9 +29,11 @@ from app.services.conversation_state import ConversationSession
 
 logger = logging.getLogger(__name__)
 
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
 
 class GeminiIntelligenceService:
-    """Orchestrates contextual recruitment interviews via Google Gemini."""
+    """Orchestrates contextual recruitment interviews and recruiter reports via Google Gemini."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -100,18 +108,81 @@ class GeminiIntelligenceService:
         """Generate a contextual recruitment reply given prior history and candidate input."""
         return await self._invoke_gemini(session, user_text)
 
+    async def generate_recruiter_report(
+        self,
+        session: ConversationSession,
+    ) -> GeminiRecruiterReportPayload:
+        """Synthesize a grounded, recruiter-facing evaluation report from the full transcript."""
+        transcript_lines = [
+            f"[Turn {idx} | {'Candidate' if turn.speaker == 'user' else 'PETER'}]: {turn.text}"
+            for idx, turn in enumerate(session.turns, start=1)
+        ]
+        transcript_block = "\n".join(transcript_lines)
+        profile_json = session.candidate_profile.model_dump_json(indent=2)
+        insights_json = session.interview_insights.model_dump_json(indent=2)
+
+        prompt = (
+            f"Generate the structured Recruiter Interview Report from this completed pre-screening session.\n\n"
+            f"Target Role: {session.role_title}\n"
+            f"Session Language: {session.language_code}\n"
+            f"Total Turns: {len(session.turns)}\n\n"
+            f"Extracted Session Candidate Profile:\n{profile_json}\n\n"
+            f"Accumulated Session Observations:\n{insights_json}\n\n"
+            f"Complete Interview Transcript:\n{transcript_block}\n\n"
+            f"Remember: mark unavailable details as 'Not assessed', distinguish Demonstrated vs Claimed skills, "
+            f"cite verbatim transcript evidence, and never fabricate qualifications or auto-reject."
+        )
+
+        contents = [
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=prompt)],
+            )
+        ]
+        report = await self._execute_structured(
+            contents=contents,
+            system_instruction=RECRUITER_REPORT_SYSTEM_PROMPT,
+            schema=GeminiRecruiterReportPayload,
+            temperature=0.25,
+        )
+        if not report.interview_summary.strip() or not report.overall_assessment.strip():
+            raise ProviderUpstreamError(
+                "Google Gemini returned an incomplete recruiter report."
+            )
+        return _normalize_report_defaults(report, session.role_title)
+
     async def _invoke_gemini(
         self,
         session: ConversationSession,
         prompt_text: str,
     ) -> GeminiStructuredResponse:
-        client = self._get_client()
         contents = self._build_contents(session, prompt_text)
-        config = types.GenerateContentConfig(
+        result = await self._execute_structured(
+            contents=contents,
             system_instruction=self._build_system_instruction(session),
+            schema=GeminiStructuredResponse,
             temperature=0.65,
+        )
+        if not result.assistant_reply.strip():
+            raise ProviderUpstreamError(
+                "Google Gemini returned an empty conversational response."
+            )
+        return result
+
+    async def _execute_structured(
+        self,
+        *,
+        contents: list[types.Content],
+        system_instruction: str,
+        schema: type[SchemaT],
+        temperature: float,
+    ) -> SchemaT:
+        client = self._get_client()
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
             response_mime_type="application/json",
-            response_schema=GeminiStructuredResponse,
+            response_schema=schema,
         )
 
         try:
@@ -124,7 +195,10 @@ class GeminiIntelligenceService:
                 timeout=self._settings.peter_api_timeout_seconds,
             )
         except asyncio.TimeoutError as exc:
-            logger.warning("Gemini request timed out after %ss", self._settings.peter_api_timeout_seconds)
+            logger.warning(
+                "Gemini request timed out after %ss",
+                self._settings.peter_api_timeout_seconds,
+            )
             raise ProviderTimeoutError(
                 "Gemini intelligence request timed out. Please try again."
             ) from exc
@@ -159,16 +233,13 @@ class GeminiIntelligenceService:
             ) from exc
 
         parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, GeminiStructuredResponse):
-            if parsed.assistant_reply.strip():
-                return parsed
+        if isinstance(parsed, schema):
+            return parsed
 
         raw_text = (getattr(response, "text", None) or "").strip()
         if raw_text:
             try:
-                validated = GeminiStructuredResponse.model_validate(json.loads(raw_text))
-                if validated.assistant_reply.strip():
-                    return validated
+                return schema.model_validate(json.loads(raw_text))
             except Exception:
                 pass
 
@@ -184,10 +255,27 @@ class GeminiIntelligenceService:
             readiness=ModuleReadiness.ACTIVE if configured else ModuleReadiness.CONFIG_REQUIRED,
             provider=f"Google Gen AI ({self._settings.gemini_model})",
             description=(
-                "Maintains interview context, generates adaptive follow-ups, and extracts evidence-based insights."
+                "Maintains interview context, generates adaptive follow-ups, and produces evidence-based recruiter reports."
                 if configured
                 else "Set GEMINI_API_KEY in backend/.env to activate Gemini intelligence."
             ),
             phase_target="Phase 2",
         )
 
+
+def _normalize_report_defaults(
+    report: GeminiRecruiterReportPayload,
+    default_role: str,
+) -> GeminiRecruiterReportPayload:
+    """Ensure blank candidate/assessment fields consistently report 'Not assessed'."""
+    info = report.candidate_info
+    info.candidate_name = info.candidate_name.strip() or "Not assessed"
+    info.target_role = info.target_role.strip() or default_role
+    info.current_role = info.current_role.strip() or "Not assessed"
+    info.years_experience = info.years_experience.strip() or "Not assessed"
+    info.availability = info.availability.strip() or "Not assessed"
+    report.relevant_experience = report.relevant_experience.strip() or "Not assessed"
+    comm = report.communication_assessment
+    comm.clarity_and_structure = comm.clarity_and_structure.strip() or "Not assessed"
+    comm.responsiveness = comm.responsiveness.strip() or "Not assessed"
+    return report
