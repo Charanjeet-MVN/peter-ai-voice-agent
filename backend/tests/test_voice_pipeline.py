@@ -284,6 +284,27 @@ def test_gemini_multiturn_context_and_invalid_key_handling() -> None:
             assert r_err.status_code == 401
             assert r_err.json()["error"] == "provider_authentication_failed"
             assert "test-gemini-key" not in r_err.text
+
+        # Gemini 400 error surfaces sanitized diagnostic reason without leaking keys
+        fake_400_client = MagicMock()
+        fake_400_client.aio.models.generate_content = AsyncMock(
+            side_effect=genai_errors.APIError(
+                400,
+                {
+                    "error": {
+                        "message": "User location is not supported for key test-gemini-key"
+                    }
+                },
+            )
+        )
+        with patch.object(
+            registry.gemini_intelligence, "_get_client", return_value=fake_400_client
+        ):
+            r_400 = client.post("/api/voice/session/start", json={})
+            assert r_400.status_code == 400
+            assert r_400.json()["error"] == "provider_upstream_error"
+            assert "User location is not supported" in r_400.json()["detail"]
+            assert "test-gemini-key" not in r_400.text
     finally:
         app.dependency_overrides.clear()
 

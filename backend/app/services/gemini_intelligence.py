@@ -204,11 +204,26 @@ class GeminiIntelligenceService:
             ) from exc
         except genai_errors.APIError as exc:
             status = getattr(exc, "code", None) or 502
-            msg = str(getattr(exc, "message", "") or exc)
-            logger.warning("Gemini APIError status=%s", status)
-            if status in (401, 403) or "API_KEY_INVALID" in msg or "API key not valid" in msg:
+            err_status = getattr(exc, "status", None) or ""
+            raw_msg = str(getattr(exc, "message", "") or exc)
+            safe_msg = _sanitize_error_message(raw_msg, self._settings.gemini_api_key)
+            logger.warning(
+                "Gemini APIError code=%s status=%s message=%s",
+                status,
+                err_status,
+                safe_msg,
+            )
+            lowered = safe_msg.lower()
+            if (
+                status in (401, 403)
+                or "api_key_invalid" in lowered
+                or "api key not valid" in lowered
+                or "api key expired" in lowered
+            ):
                 raise ProviderAuthError(
-                    "Google Gemini rejected the API key. Verify GEMINI_API_KEY in backend/.env."
+                    f"Google Gemini rejected the API key: {safe_msg}"
+                    if safe_msg
+                    else "Google Gemini rejected the API key. Verify GEMINI_API_KEY."
                 ) from exc
             if status == 429:
                 raise ProviderUpstreamError(
@@ -222,8 +237,13 @@ class GeminiIntelligenceService:
                     status_code=400,
                     error_code="invalid_model",
                 ) from exc
+            detail = (
+                f"Google Gemini request failed ({status}): {safe_msg}"
+                if safe_msg
+                else f"Google Gemini request failed ({status})."
+            )
             raise ProviderUpstreamError(
-                f"Google Gemini request failed ({status}).",
+                detail,
                 status_code=502 if status >= 500 else 400,
             ) from exc
         except Exception as exc:
@@ -261,6 +281,14 @@ class GeminiIntelligenceService:
             ),
             phase_target="Phase 2",
         )
+
+
+def _sanitize_error_message(message: str, api_key: str | None) -> str:
+    """Strip any secret key material and truncate upstream error message safely."""
+    cleaned = " ".join(message.split()).strip()
+    if api_key and api_key.strip():
+        cleaned = cleaned.replace(api_key.strip(), "[REDACTED]")
+    return cleaned[:300]
 
 
 def _normalize_report_defaults(
